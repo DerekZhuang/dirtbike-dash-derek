@@ -111,40 +111,70 @@ pub fn get_error_code_strings(codes: u32) -> Vec<String> {
     out
 }
 
+// ── per-bike battery setup ──────────────────────────────────────────────────
+// Pick the bike with one feature: `db`, `b6` or `bb`. Add a bike: add a feature in
+// Cargo.toml, a line to battery_props.txt, and an entry in bike_profile().
+struct BikeProfile {
+    name: &'static str,
+    props_line: usize,          // which line of battery_props.txt holds its capacity (mAh)
+    cells_series: Option<f64>,  // cells in series in the main pack; None = not filled in yet
+}
+
+// only one bike per build: two would silently override each other
+#[cfg(any(
+    all(feature = "db", feature = "b6"),
+    all(feature = "db", feature = "bb"),
+    all(feature = "b6", feature = "bb"),
+))]
+compile_error!("enable only one bike feature: `db`, `b6` or `bb`");
+
+fn bike_profile() -> Option<BikeProfile> {
+    if cfg!(feature = "db") {
+        // TODO: fill in the dirtbike's series cell count
+        return Some(BikeProfile { name: "dirtbike (db)", props_line: 0, cells_series: None });
+    }
+    if cfg!(feature = "b6") {
+        return Some(BikeProfile { name: "Bolt 6 (b6)", props_line: 1, cells_series: Some(141.0) });
+    }
+    if cfg!(feature = "bb") {
+        // TODO: fill in the Baby Bolt's series cell count
+        return Some(BikeProfile { name: "Baby Bolt (bb)", props_line: 2, cells_series: None });
+    }
+    None
+}
+
+// builds the SOC estimator for the selected bike, or explains why it can't
+fn soc_estimator_for_bike(soc_data: &ndarray::Array2<f64>, battery_props: &[f64]) -> Option<soc::SocEstimator> {
+    let Some(bike) = bike_profile() else {
+        eprintln!("[SOC] No bike selected (build with `db`, `b6` or `bb`). SOC disabled.");
+        return None;
+    };
+    let Some(cells) = bike.cells_series.filter(|&c| c > 0.0) else {
+        eprintln!("[SOC] Series cell count for {} is not set in backend.rs bike_profile(). SOC disabled.", bike.name);
+        return None;
+    };
+    let Some(&capacity_mah) = battery_props.get(bike.props_line).filter(|&&c| c > 0.0) else {
+        eprintln!(
+            "[SOC] battery_props.txt has no valid capacity on line {} for {}. SOC disabled.",
+            bike.props_line + 1, bike.name
+        );
+        return None;
+    };
+    println!("[SOC] {}: {} cells in series, {} mAh", bike.name, cells, capacity_mah);
+    Some(soc::SocEstimator::new(soc_data, capacity_mah, cells))
+}
+
 // updates all the variables
 pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, _initial_time: &Instant) {
 
     // read the data in the file to start
     let soc_data = soc::read_soctable();
     let battery_props = soc::read_battery_props();
-    let mut max_cap= 0.0;
-    let mut orientation = 0.0;
-
-    // match use cases. add as needed
-    match cfg!(feature = "db") {
-        true => {
-        max_cap = battery_props[0];
-        
-        },
-        false => (),
-    }
-    match cfg!(feature = "b6") {
-        true => {
-        max_cap = battery_props[1];
-        orientation = 141.0;
-        },
-        false => (),
-    }
-    match cfg!(feature = "bb") {
-        true => {
-        max_cap = battery_props[2];
-        },
-        false => (),
-    }
 
     // SOC state carries across ticks (coulomb counting), so it lives out here.
-    // battery_props capacities are in mAh, `orientation` is the number of cells in series
-    let mut soc_estimator = soc::SocEstimator::new(&soc_data, max_cap, orientation);
+    // None = SOC disabled (no bike selected or its battery setup is incomplete);
+    // the rest of the dash keeps working and SOC reads 0.
+    let mut soc_estimator = soc_estimator_for_bike(&soc_data, &battery_props);
 
     // torque model state carries across ticks (ramp + I²t), so it lives out here
     let mut torque_model = TorqueModel::new(&motor::EMRAX_268_MV);
@@ -162,7 +192,7 @@ pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, _initial_ti
         let current = raw.pack_current as f64 * PACK_CURRENT_SCALE;
 
         // soc: set from voltage once, then coulomb counted (see soc.rs)
-        let soc_value = soc_estimator.update(voltage, current);
+        let soc_value = soc_estimator.as_mut().map_or(0.0, |s| s.update(voltage, current));
 
         // torque model: throttle % (pack current / 175 A) + motor rpm + pack voltage
         let throttle = current * MAX_PACK_CURRENT * 100.0; // % of 175 A
@@ -234,7 +264,7 @@ pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, _initial_ti
         thread::sleep(Duration::from_millis(1));
 
         if 1==0 {
-        soc::write_soc_table(&soc_estimator.table_v, &soc_estimator.table_c); // writes the soc table on shutdown. Or, it will I just c=havent figured out implementation.
+        if let Some(s) = &soc_estimator { soc::write_soc_table(&s.table_v, &s.table_c); } // writes the soc table on shutdown. Or, it will I just c=havent figured out implementation.
         }
     }
 }
