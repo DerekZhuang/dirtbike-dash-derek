@@ -38,6 +38,10 @@ can = ["dep:can", "dep:socketcan"]
 # requires can working 
 sim = ["can"]
 
+# simulator without a CAN bus: fake frames go straight into the decoder,
+# so no vcan / kernel module is needed (works in stock WSL)
+fakesim = []
+
 # soc requires can obviously
 soc = ["can"]
 

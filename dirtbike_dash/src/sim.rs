@@ -1,3 +1,8 @@
+// Two ways to deliver frames:
+//   `sim`     → writes real frames to the vcan0 socket (needs the vcan kernel module)
+//   `fakesim` → hands frames straight to can::inject(), no socket at all
+// If both are enabled, `sim` wins.
+#[cfg(feature = "sim")]
 use socketcan::{CanDataFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 use std::{thread, time::Duration};
 
@@ -26,13 +31,54 @@ const TICK_MS: u64 = 20;
 
 // Build and send one CAN frame.  Panics on ID creation failure (all our
 // IDs are valid standard IDs) but logs and continues on socket write errors.
-fn send(sock: &CanSocket, id: u16, data: &[u8]) {
+#[cfg(feature = "sim")]
+struct Sink {
+    sock: CanSocket,
+}
+
+#[cfg(not(feature = "sim"))]
+struct Sink;
+
+#[cfg(feature = "sim")]
+fn open_sink() -> Option<Sink> {
+    match CanSocket::open("vcan0") {
+        Ok(sock) => {
+            println!("[SIM] CAN simulator started — sending frames on vcan0 at 50 Hz");
+            Some(Sink { sock })
+        }
+        Err(e) => {
+            eprintln!(
+                "[SIM] Failed to open vcan0: {e}\n\
+                 [SIM] Run these commands first:\n\
+                 [SIM]   sudo modprobe vcan\n\
+                 [SIM]   sudo ip link add dev vcan0 type vcan\n\
+                 [SIM]   sudo ip link set up vcan0\n\
+                 [SIM] (or build with `fakesim` instead of `sim` to skip vcan)"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "sim"))]
+fn open_sink() -> Option<Sink> {
+    println!("[SIM] In-process simulator started (fakesim) — no CAN bus, 50 Hz");
+    Some(Sink)
+}
+
+#[cfg(feature = "sim")]
+fn send(sink: &Sink, id: u16, data: &[u8]) {
     let sid = StandardId::new(id).expect("invalid standard CAN ID");
     if let Some(frame) = CanDataFrame::new(sid, data) {
-        if let Err(e) = sock.write_frame(&frame) {
+        if let Err(e) = sink.sock.write_frame(&frame) {
             eprintln!("[SIM] write 0x{id:03X}: {e}");
         }
     }
+}
+
+#[cfg(not(feature = "sim"))]
+fn send(_sink: &Sink, id: u16, data: &[u8]) {
+    crate::can::inject(id as u32, data);
 }
 
 /// Little-endian u16 → two bytes, matching `safe_u16(d, lo, hi)` decoding.
@@ -72,22 +118,7 @@ pub fn spawn() {
 }
 
 fn run_sim() {
-    // Open the virtual CAN socket
-    let sock = match CanSocket::open("vcan0") {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "[SIM] Failed to open vcan0: {e}\n\
-                 [SIM] Run these commands first:\n\
-                 [SIM]   sudo modprobe vcan\n\
-                 [SIM]   sudo ip link add dev vcan0 type vcan\n\
-                 [SIM]   sudo ip link set up vcan0"
-            );
-            return;
-        }
-    };
-
-    println!("[SIM] CAN simulator started — sending frames on vcan0 at 50 Hz");
+    let Some(sink) = open_sink() else { return };
 
     // ── Mutable "physical" state ────────────────────────────────────────
     // Start mid-Riding phase (see phase table below) so the bike comes up
@@ -258,71 +289,71 @@ fn run_sim() {
         // ── 0x700 AUX_BATTERY ───────────────────────────────────────────
         {
             let v = le(aux_voltage);
-            send(&sock, AUX_BATTERY, &[v[0], v[1]]);
+            send(&sink, AUX_BATTERY, &[v[0], v[1]]);
         }
 
         // ── 0x6B0 INFO ──────────────────────────────────────────────────
         {
             let cur = (pack_current as u16).to_le_bytes();
             let vol = le(pack_voltage);
-            send(&sock, INFO, &[cur[0], cur[1], vol[0], vol[1], pack_soc, bms_fault_byte, 0, 0]);
+            send(&sink, INFO, &[cur[0], cur[1], vol[0], vol[1], pack_soc, bms_fault_byte, 0, 0]);
         }
 
         // ── 0x6B4 MAIN_PACK_TEMP ───────────────────────────────────────
         {
             let hi = le(high_cell_t);
             let lo = le(low_cell_t);
-            send(&sock, MAIN_PACK_TEMP, &[hi[0], hi[1], lo[0], lo[1]]);
+            send(&sink, MAIN_PACK_TEMP, &[hi[0], hi[1], lo[0], lo[1]]);
         }
 
         // ── 0x6B3 CELL_MAX_MIN_VOLTAGES ─────────────────────────────────
         {
             let hi = le(highest_cell);
             let lo = le(lowest_cell);
-            send(&sock, CELL_MAX_MIN_VOLTAGES, &[0, 0, hi[0], hi[1], lo[0], lo[1]]);
+            send(&sink, CELL_MAX_MIN_VOLTAGES, &[0, 0, hi[0], hi[1], lo[0], lo[1]]);
         }
 
         // ── 0xA2 MOTOR_TEMP ─────────────────────────────────────────────
         {
             let t = le(motor_temp);
-            send(&sock, MOTOR_TEMP, &[0, 0, 0, 0, t[0], t[1]]);
+            send(&sink, MOTOR_TEMP, &[0, 0, 0, 0, t[0], t[1]]);
         }
 
         // ── 0x6B1 BMS_TEMP ──────────────────────────────────────────────
         {
             let t = le(bms_temp);
-            send(&sock, BMS_TEMP, &[0, 0, 0, 0, t[0], t[1]]);
+            send(&sink, BMS_TEMP, &[0, 0, 0, 0, t[0], t[1]]);
         }
 
         // ── 0xA5 RPM ────────────────────────────────────────────────────
         {
             let s = (motor_speed as u16).to_le_bytes();
-            send(&sock, RPM, &[0, 0, s[0], s[1]]);
+            send(&sink, RPM, &[0, 0, s[0], s[1]]);
         }
 
         // ── 0xA0 MC_TEMP ────────────────────────────────────────────────
         {
             let t = le(mc_temp);
-            send(&sock, MC_TEMP, &[t[0], t[1], t[0], t[1], t[0], t[1]]);
+            send(&sink, MC_TEMP, &[t[0], t[1], t[0], t[1], t[0], t[1]]);
         }
 
         // ── 0x0AB MC_FAULTS ─────────────────────────────────────────────
         {
             let byte = if mc_fault { 0x01 } else { 0x00 };
-            send(&sock, MC_FAULTS, &[byte, 0, 0, 0, 0, 0, 0, 0]);
+            send(&sink, MC_FAULTS, &[byte, 0, 0, 0, 0, 0, 0, 0]);
         }
 
         // ── 0x0AA INTERNAL_STATES ───────────────────────────────────────
         if bike_status > 0 {
             let raw = bike_status_to_raw_vsm(bike_status);
             let r = raw.to_le_bytes();
-            send(&sock, INTERNAL_STATES, &[r[0], r[1], 0, 0, 0, 0, 0, 0]);
+            send(&sink, INTERNAL_STATES, &[r[0], r[1], 0, 0, 0, 0, 0, 0]);
         }
 
         // ── 0x706 ACC_SIGNAL ────────────────────────────────────────────
         {
             let byte = if bike_status == 0 { 0u8 } else { 1u8 };
-            send(&sock, ACC_SIGNAL, &[byte]);
+            send(&sink, ACC_SIGNAL, &[byte]);
         }
 
         // ── 0x6B6 BMS_ERROR_CODES ───────────────────────────────────────
@@ -331,7 +362,7 @@ fn run_sim() {
             let d0 = ((bms_error_codes >> 8) & 0xFF) as u8;
             let d1 = ((bms_error_codes >> 16) & 0xFF) as u8;
             let d2 = (bms_error_codes & 0xFF) as u8;
-            send(&sock, BMS_ERROR_CODES_ID, &[d0, d1, d2]);
+            send(&sink, BMS_ERROR_CODES_ID, &[d0, d1, d2]);
         }
 
         tick += 1;

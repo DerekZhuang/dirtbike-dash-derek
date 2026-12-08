@@ -4,7 +4,7 @@ mod gps;
 mod soc;
 mod motor;
 
-#[cfg(feature = "sim")]
+#[cfg(any(feature = "sim", feature = "fakesim"))]
 mod sim;
 
 use std::{
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 slint::include_modules!();
 
 // human-readable label for backend::Backend.bike_status
-#[cfg(feature = "release")]
+#[cfg(any(feature = "release", feature = "debug"))]
 fn status_label(s: i32) -> &'static str {
     match s {
         0 => "OFF",
@@ -132,9 +132,9 @@ fn main() {
     }
 
     // makes the sim thread if passed with sim
-    #[cfg(feature = "sim")]
+    #[cfg(any(feature = "sim", feature = "fakesim"))]
     {
-        println!("[MAIN] Simulator mode — writing fake CAN frames to {iface}");
+        println!("[MAIN] Simulator mode");
         sim::spawn();
     }
 
@@ -146,62 +146,78 @@ fn main() {
     run_ui(std::sync::Arc::clone(&backend), initial_time);
 
 
-    // prints. please say it looks cool i put too much time into making it line up
+    // terminal readout. rows are collected first, then every one is padded to the
+    // same width, so the right-hand border lines up no matter what the value is.
     #[cfg(feature = "debug")]
     loop {
         thread::sleep(Duration::from_secs(1));
         let b: backend::Backend = backend.lock().unwrap().clone();
-
-        let status_label = match b.bike_status {
-            0 => "OFF",
-            1 => "Idle",
-            2 => "Precharge",
-            3 => "Ready",
-            4 => "Active",
-            5 => "FAULT",
-            _ => "???",
-        };
-
-        print!("\x1B[2J\x1B[H"); // clear terminal
-        println!("╔══════════════════════════════════════════╗");
-        println!("║         DIRTBIKE DASH  —  {:>10}     ║", status_label);
-        println!("╠══════════════════════════════════════════╣");
-        println!("║  Time active   :  {:>7.1} secs           ║", initial_time.elapsed().as_secs_f64());
-        println!("║  Motor temp    :  {:>7.1} °C             ║", b.motor_temp);
-        println!("║  MC temp       :  {:>7.1} °C             ║", b.mc_temp);
-        println!("║  BMS temp      :  {:>7.1} °C             ║", b.bms_temp);
-        println!("║  High cell T   :  {:>7.1} °C             ║", b.high_cell_temp);
-        println!("║  Low  cell T   :  {:>7.1} °C             ║", b.low_cell_temp);
-        println!("╠══════════════════════════════════════════╣");
-        println!("║  Pack SOC      :  {:>7.1} %              ║", b.pack_soc);
-        println!("║  Pack voltage  :  {:>7.1} V              ║", b.pack_voltage);
-        println!("║  Pack current  :  {:>7.1} A              ║", b.pack_current);
-        println!("║  Aux voltage   :  {:>7.1} V              ║", b.aux_voltage);
-        println!("║  Aux %         :  {:>7.1} %              ║", b.aux_percentage);
-        println!("╠══════════════════════════════════════════╣");
-        println!("║  Motor speed   :  {:>7.1} RPM            ║", b.motor_speed);
-        println!("║  Speed (motor) :  {:>7.1} mph            ║", b.bike_speed_motor);
-        println!("║  Speed (GPS)   :  {:>7.1} mph            ║", b.bike_speed_gps);
-        println!("║  Motor on      :  {:>7}                ║", b.motor_on);
-        println!("║  Throttle(%)   :  {:>7}                ║", b.throttle);
-        println!("╠══════════════════════════════════════════╣");
-        println!("║  MC fault      :  {:>7}                ║", b.mc_fault);
-        println!("║  BMS fault     :  {:>7}                ║", b.bms_fault);
-        println!("║  BMS warning   :  {:>7}                ║", b.bms_warning);
-        println!("║  BMS error     :  {:>7}                ║", b.bms_error);
-        println!("║  BMS err codes : 0x{:06X}                ║", b.bms_error_codes);
-        if !b.bms_error_code_string.is_empty() { // bms errors aren't displayed by default, this picks them out and makes them a new line
-            for msg in &b.bms_error_code_string {
-                println!("║    ⚠ {:<36}║", msg);
-            }
-        }
-        println!("╠══════════════════════════════════════════╣");
-        println!("║  GPS           :  ({:2.3}, {:2.3})     ║", b.lat, b.lon);
-        println!("║  Altitude      :  {:>7.1} m                   ║", b.altitude_m);
-        println!("║  Heading       :  {:>7.1}°                 ║",
-                 b.heading_deg.map(|h| format!("{:.1}", h)).unwrap_or_else(|| "---".into())); // random cluade line because I was obessed with making it pretty and couldn't figure it out. I don't know how it works and im afraid to touch it
-        println!("║  GPS fix       :  {:>5} (mode {})             ║", b.gps_fix_valid, b.gps_fix_mode);
-        println!("║  GPS time      :  {:>5} s                ║", b.gps_timestamp_s);
-        println!("╚══════════════════════════════════════════╝");
+        print!("{}", render_debug(&b, initial_time.elapsed().as_secs_f64()));
     }
+}
+
+// builds one frame of the terminal readout as a single string
+#[cfg(feature = "debug")]
+fn render_debug(b: &backend::Backend, time_active: f64) -> String {
+    const W: usize = 42; // characters between the two ║ borders
+    const SEP: &str = ""; // an empty row is drawn as a separator line
+
+    let row = |label: &str, value: String| format!("  {label:<14}:  {value}");
+    let num = |v: f64, unit: &str| format!("{v:>8.1} {unit}");
+    let flag = |v: bool| format!("{v:>8}");
+
+    let mut rows = vec![
+        row("Time active",   num(time_active, "s")),
+        row("Motor temp",    num(b.motor_temp, "°C")),
+        row("MC temp",       num(b.mc_temp, "°C")),
+        row("BMS temp",      num(b.bms_temp, "°C")),
+        row("High cell T",   num(b.high_cell_temp, "°C")),
+        row("Low  cell T",   num(b.low_cell_temp, "°C")),
+        SEP.into(),
+        row("Pack SOC",      num(b.pack_soc, "%")),
+        row("Pack voltage",  num(b.pack_voltage, "V")),
+        row("Pack current",  num(b.pack_current, "A")),
+        row("Aux voltage",   num(b.aux_voltage, "V")),
+        row("Aux %",         num(b.aux_percentage, "%")),
+        SEP.into(),
+        row("Motor speed",   num(b.motor_speed, "RPM")),
+        row("Speed (motor)", num(b.bike_speed_motor, "mph")),
+        row("Speed (GPS)",   num(b.bike_speed_gps as f64, "mph")),
+        row("Motor on",      flag(b.motor_on)),
+        row("Throttle",      num(b.throttle, "%")),
+        SEP.into(),
+        row("MC fault",      flag(b.mc_fault)),
+        row("BMS fault",     flag(b.bms_fault)),
+        row("BMS warning",   flag(b.bms_warning)),
+        row("BMS error",     flag(b.bms_error)),
+        row("BMS err codes", format!("{:>8}", format!("0x{:06X}", b.bms_error_codes))),
+    ];
+    // active BMS warnings/errors each get their own line
+    rows.extend(b.bms_error_code_string.iter().map(|msg| format!("    ! {msg}")));
+    rows.extend([
+        SEP.into(),
+        row("GPS",           format!("{:.5}, {:.5}", b.lat, b.lon)),
+        row("Altitude",      num(b.altitude_m, "m")),
+        row("Heading",       match b.heading_deg {
+            Some(h) => num(h, "°"),
+            None    => format!("{:>8} °", "---"),
+        }),
+        row("GPS fix",       format!("{:>8} (mode {})", b.gps_fix_valid, b.gps_fix_mode)),
+        row("GPS time",      num(b.gps_timestamp_s, "s")),
+    ]);
+
+    // clear screen + whole box in one string, so the terminal doesn't flicker
+    let bar = "═".repeat(W);
+    let title = format!("DIRTBIKE DASH  —  {}", status_label(b.bike_status));
+    let mut out = format!("\x1B[2J\x1B[H╔{bar}╗\n║{title:^W$}║\n╠{bar}╣\n");
+    for text in rows {
+        if text.is_empty() {
+            out += &format!("╠{bar}╣\n");
+        } else {
+            let text: String = text.chars().take(W).collect(); // never overflow the box
+            out += &format!("║{text:<W$}║\n");
+        }
+    }
+    out += &format!("╚{bar}╝\n");
+    out
 }

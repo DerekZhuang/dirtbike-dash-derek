@@ -259,6 +259,21 @@ fn process_frame(
     }
 }
 
+// averagers used by inject(); the socket reader keeps its own
+#[cfg(all(feature = "fakesim", not(feature = "sim")))]
+static INJECT_AVERAGERS: Mutex<(VoltageAverager, VoltageAverager)> =
+    Mutex::new((VoltageAverager::new(), VoltageAverager::new()));
+
+// feeds one frame straight into the decoder, as if it came off the bus.
+// used by the `fakesim` feature so the simulator works without vcan.
+#[cfg(all(feature = "fakesim", not(feature = "sim")))]
+pub fn inject(id: u32, d: &[u8]) {
+    let mut avg = INJECT_AVERAGERS.lock().unwrap();
+    let (low_avg, high_avg) = &mut *avg;
+    let mut guard = DATA.lock().unwrap();
+    process_frame(id, d, &mut guard, low_avg, high_avg);
+}
+
 // just reads can
 #[cfg(feature = "can")]
 pub fn run(iface: &str) -> anyhow::Result<()> {
