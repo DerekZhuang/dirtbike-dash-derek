@@ -112,7 +112,7 @@ pub fn get_error_code_strings(codes: u32) -> Vec<String> {
 }
 
 // updates all the variables
-pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, initial_time: &Instant) {
+pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, _initial_time: &Instant) {
 
     // read the data in the file to start
     let soc_data = soc::read_soctable();
@@ -142,12 +142,9 @@ pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, initial_tim
         false => (),
     }
 
-    // buffers for the data collection rows
-    let mut v_buf: Vec<f64> = soc_data.row(0).to_vec();
-    let mut c_buf: Vec<f64> = soc_data.row(1).to_vec();
-
-    
-    let ocv_curve = soc::ocv_curve(soc_data);
+    // SOC state carries across ticks (coulomb counting), so it lives out here.
+    // battery_props capacities are in mAh, `orientation` is the number of cells in series
+    let mut soc_estimator = soc::SocEstimator::new(&soc_data, max_cap, orientation);
 
     // torque model state carries across ticks (ramp + I²t), so it lives out here
     let mut torque_model = TorqueModel::new(&motor::EMRAX_268_MV);
@@ -164,10 +161,8 @@ pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, initial_tim
         let voltage = raw.pack_voltage as f64 * PACK_VOLTAGE_SCALE;
         let current = raw.pack_current as f64 * PACK_CURRENT_SCALE;
 
-        // soc calculations
-
-        // updates soc values
-        let soc_value = soc::data_collection(voltage, ocv_curve.clone(), &mut v_buf, &mut c_buf, &max_cap, &current, &initial_time, orientation);
+        // soc: set from voltage once, then coulomb counted (see soc.rs)
+        let soc_value = soc_estimator.update(voltage, current);
 
         // torque model: throttle % (pack current / 175 A) + motor rpm + pack voltage
         let throttle = current * MAX_PACK_CURRENT * 100.0; // % of 175 A
@@ -239,7 +234,7 @@ pub fn update_vars(shared: Arc<Mutex<Backend>>, gps: SharedGpsState, initial_tim
         thread::sleep(Duration::from_millis(1));
 
         if 1==0 {
-        soc::write_soc_table(&v_buf, &c_buf); // writes the soc table on shutdown. Or, it will I just c=havent figured out implementation.
+        soc::write_soc_table(&soc_estimator.table_v, &soc_estimator.table_c); // writes the soc table on shutdown. Or, it will I just c=havent figured out implementation.
         }
     }
 }
