@@ -111,3 +111,7 @@ Builds the gui based on slint (*NOT BUILT CURRENTLY GO WHINE TO CAYDEN*)
 - Blake Gaither (All Backend -GPS)
 - Cayden Cubbin (Frontend)
 - Max Lupariello (GPS)
+
+### Project also contributed by:
+ - Derek Zhuang(this repo specifically)
+ 
